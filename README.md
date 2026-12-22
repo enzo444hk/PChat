@@ -12,7 +12,7 @@ Deux modes indépendants surveillent les alertes reçues par IMAP :
 3. **Vérifier le lien des e-mails** : examinez localement le format exact d'une alerte Leboncoin et, si nécessaire, ajustez `AD_URL_REGEX`. Par défaut, le premier groupe capturé correspond à l'ID de l'annonce. Si un lien de redirection est utilisé, les logs `[INFO]` affichent les domaines trouvés pour faciliter l'adaptation ; ne désactivez pas les protections du site.
 4. **Vérifier les sélecteurs (mode `bot.py`)** : sur une annonce réelle, ouvrez F12 et vérifiez les noms des boutons et le champ de message. Les constantes du script sont génériques ; adaptez-les si nécessaire. Commencez avec `AUTO_SEND=false` et contrôlez le comportement avant tout envoi.
 
-Exécutez les tests avec `python -m unittest -v test_common.py`. Ils ne se connectent ni à Leboncoin ni à IMAP.
+Exécutez les tests avec `python -m unittest -v test_common.py test_automation.py`. Ils ne se connectent ni à Leboncoin ni à IMAP.
 
 ## Déploiement Render
 
@@ -51,8 +51,43 @@ Pour une veille continue, préférez un **Background Worker**. Un **Web Service*
 | `PORT` | Non défini | Facultatif ; nécessaire seulement pour un Web Service |
 | `LBC_STORAGE_STATE_B64` | Non défini | `bot.py` uniquement ; base64 du `storage_state.json` local |
 | `AUTO_SEND` | `false` | `bot.py` uniquement ; `true` active le clic d'envoi |
+| `GEMINI_API_KEY` | Vide | Moteur IA facultatif |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | API Gemini REST |
+| `NEGOTIATION_MODE` | `both` | `both`, `sell_only`, `buy_only` ou `off` |
+| `PRICING_FILE` | `pricing.json` | Règles locales ignorées par Git |
+| `PRICING_JSON_B64` | Vide | Fichier de règles encodé en base64 sur Render |
+| `SAVED_SEARCH_FILTER` | Vide | Noms de recherches séparés par des virgules |
+| `MAX_EMAIL_AGE_HOURS` | `6` | Âge maximal des e-mails traités |
+| `MAX_AUTO_MESSAGES_PER_HOUR` | `5` | Plafond horaire |
+| `MAX_AUTO_MESSAGES_PER_DAY` | `20` | Plafond journalier |
+| `MAX_CONVERSATION_TURNS` | `4` | Tours maximum par conversation |
+| `MIN_SECONDS_BETWEEN_SENDS` | `90` | Délai minimum entre deux envois |
+| `BLOCK_COOLDOWN_MINUTES` | `60` | Durée du coupe-circuit |
+| `MAX_MESSAGE_LENGTH` | `450` | Longueur maximale des messages |
+| `MAX_BUY_ASK_RATIO` | `1.25` | Ratio d'alerte achat |
+| `DISCORD_WEBHOOK_BUY` | Vide | Repli sur `DISCORD_WEBHOOK` |
+| `DISCORD_WEBHOOK_SELL` | Vide | Repli sur `DISCORD_WEBHOOK` |
+| `DISCORD_WEBHOOK_ORDERS` | Vide | Repli sur `DISCORD_WEBHOOK` |
+| `DISCORD_WEBHOOK_LISTINGS` | Vide | Repli sur `DISCORD_WEBHOOK` |
+| `DISCORD_WEBHOOK_SYSTEM` | Vide | Repli sur `DISCORD_WEBHOOK` |
+| `SHEETS_WEBHOOK_URL` | Vide | Journalisation Google Sheets optionnelle |
 
 `EMAIL_USER` et `EMAIL_PASS` sont requis dans les deux modes. N'utilisez jamais le mot de passe Gmail principal. Le webhook Discord peut être renouvelé s'il a été exposé.
+
+Le fichier `pricing.example.json` documente le format attendu. Copiez-le en `pricing.json`, adaptez les inventaires et cibles, puis encodez-le pour Render :
+
+```bash
+base64 -w 0 pricing.json
+```
+
+Collez le résultat dans `PRICING_JSON_B64`. `pricing.json` reste ignoré par Git et Docker.
+
+Exécution locale du conteneur Playwright :
+
+```bash
+docker build -t pchat .
+docker run --env-file .env pchat
+```
 
 ## Fichiers sensibles et modes
 

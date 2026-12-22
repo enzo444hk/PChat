@@ -1,0 +1,25 @@
+{
+  "sell_inventory": [
+    {
+      "match_keywords": ["iphone", "smartphone"],
+      "title": "iPhone",
+      "cost_price": 300,
+      "listed_price": 450,
+      "min_sell_price": 400,
+      "shipping_allowed": true,
+      "location": "Paris",
+      "specs_summary": "Smartphone en bon état",
+      "condition": "Bon état"
+    }
+  ],
+  "buy_targets": [
+    {
+      "search_name": "Ordinateur portable",
+      "keywords": ["pc", "ordinateur", "portable"],
+      "target_buy_price": 450,
+      "max_buy_price": 500,
+      "opening_style": "courtois",
+      "required_checks": ["facture", "test au démarrage"]
+    }
+  ]
+}

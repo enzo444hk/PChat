@@ -10,6 +10,6 @@ RUN apt-get update \
     && playwright install --with-deps chromium \
     && rm -rf /var/lib/apt/lists/*
 
-COPY alert_bot.py bot.py ./
+COPY *.py pricing.example.json ./
 
 CMD ["python", "bot.py"]

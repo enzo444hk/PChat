@@ -22,6 +22,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Callable
 
+from classifier import classify_email
+
 
 DEFAULT_AD_URL_REGEX = (
     r"https?://(?:www\.)?leboncoin\.fr/(?:ad/)?[a-zA-Z0-9_-]+/(\d+)(?:\.htm)?"
@@ -258,6 +260,19 @@ def process_imap_cycle(
             message = _parse_message(raw_message)
             sender = decode_mime_header(str(message.get("From", "")))
             subject = decode_mime_header(str(message.get("Subject", "")))
+            classified = classify_email(message)
+            if classified.category in {"ignored", "order_or_sale", "listing_status"}:
+                log(
+                    "INFO",
+                    f"Email {classified.category}: {classified.reason}; sujet={subject[:160]!r}",
+                )
+                message_id = decode_mime_header(str(message.get("Message-ID", ""))).strip()
+                if not message_id:
+                    message_id = f"uid-{uid_bytes.decode(errors='replace')}"
+                state.add("message", message_id)
+                if bool(config["mark_as_seen"]):
+                    connection.uid("STORE", uid_bytes, "+FLAGS", "(\\Seen)")
+                continue
             if str(config["sender_filter"]).casefold() not in sender.casefold():
                 continue
             subject_filter = str(config["subject_filter"])

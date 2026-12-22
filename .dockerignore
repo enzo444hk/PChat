@@ -9,6 +9,7 @@ __pycache__/
 .venv/
 venv/
 tmp/
+pricing.json
 .git/
 .github/
 test_common.py
