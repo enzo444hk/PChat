@@ -1,0 +1,15 @@
+.env
+.env.*
+!.env.example
+storage_state.json
+lbc_seen.json
+lbc_profile/
+__pycache__/
+*.pyc
+.venv/
+venv/
+tmp/
+.git/
+.github/
+test_common.py
+save_session.py
