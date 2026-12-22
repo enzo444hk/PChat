@@ -1,0 +1,25 @@
+{
+  "sell_inventory": [
+    {
+      "match_keywords": ["rtx 4060"],
+      "title": "Carte graphique RTX 4060",
+      "cost_price": 250,
+      "listed_price": 340,
+      "min_sell_price": 315,
+      "shipping_allowed": true,
+      "location": "À compléter",
+      "specs_summary": "À compléter avec les caractéristiques vérifiées.",
+      "condition": "À compléter après vérification."
+    }
+  ],
+  "buy_targets": [
+    {
+      "search_name": "pc rtx 4060 sans processeur",
+      "keywords": ["RTX 4060", "sans processeur"],
+      "target_buy_price": 350,
+      "max_buy_price": 420,
+      "opening_style": "Poli, bref, sans engagement d'achat.",
+      "required_checks": ["Facture", "Boîte", "Test de fonctionnement"]
+    }
+  ]
+}

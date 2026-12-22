@@ -3,6 +3,7 @@
 !.env.example
 storage_state.json
 lbc_seen.json
+pricing.json
 lbc_profile/
 __pycache__/
 *.pyc

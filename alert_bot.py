@@ -1,103 +1,76 @@
 #!/usr/bin/env python3
-"""Veille IMAP légère et notifications Discord pour les alertes Leboncoin."""
+"""IMAP watcher without Playwright; sends classified events and drafts to Discord."""
 
 from __future__ import annotations
 
-import email
 import email.header
-import email.policy
+import email.utils
+import hashlib
 import html
-import imaplib
 import json
+import math
 import os
 import re
 import tempfile
 import threading
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Callable
 
-
-DEFAULT_AD_URL_REGEX = (
-    r"https?://(?:www\.)?leboncoin\.fr/(?:ad/)?[a-zA-Z0-9_-]+/(\d+)(?:\.htm)?"
+from classifier import classify_email, decode_mime_header, extract_message_text
+from common import (
+    MAX_STATE_IDS,
+    StateStore,
+    env_int,
+    imap_batch,
+    load_pricing_config,
 )
+from negotiator import Decision, negotiate
+from notifier import notify_event
+
+
 URL_REGEX = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 URL_TRAILING_PUNCTUATION = ".,;:!?)]}"
-MAX_STATE_IDS = 2000
 
 
 def log(level: str, message: str) -> None:
     print(f"[{level}] {message}", flush=True)
 
 
-def decode_mime_header(value: str | None) -> str:
-    if not value:
-        return ""
-    decoded: list[str] = []
-    for fragment, charset in email.header.decode_header(value):
-        if isinstance(fragment, bytes):
-            try:
-                decoded.append(fragment.decode(charset or "utf-8", errors="replace"))
-            except LookupError:
-                decoded.append(fragment.decode("utf-8", errors="replace"))
-        else:
-            decoded.append(fragment)
-    return "".join(decoded)
-
-
-def _decode_part(part: email.message.Message) -> str:
-    payload = part.get_payload(decode=True)
-    if payload is None:
-        raw_payload = part.get_payload()
-        return raw_payload if isinstance(raw_payload, str) else ""
-    charset = part.get_content_charset() or "utf-8"
-    try:
-        return payload.decode(charset, errors="replace")
-    except LookupError:
-        return payload.decode("utf-8", errors="replace")
-
-
-def extract_message_text(message: email.message.Message) -> str:
-    chunks: list[str] = []
-    parts = message.walk() if message.is_multipart() else (message,)
-    for part in parts:
-        if part.get_content_maintype() == "multipart":
-            continue
-        if part.get_content_type() not in {"text/plain", "text/html"}:
-            continue
-        if part.get_content_disposition() == "attachment":
-            continue
-        chunks.append(html.unescape(_decode_part(part)))
-    return "\n".join(chunks)
+def find_ad_links(text: str, ad_url_regex: str | re.Pattern[str]) -> list[tuple[str, str]]:
+    pattern = re.compile(ad_url_regex) if isinstance(ad_url_regex, str) else ad_url_regex
+    result: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for candidate in extract_urls(text):
+        match = pattern.search(candidate)
+        if match:
+            listing_id = match.group(1) if match.lastindex else match.group(0)
+            if listing_id not in seen:
+                result.append((listing_id, candidate))
+                seen.add(listing_id)
+    return result
 
 
 def extract_urls(text: str) -> list[str]:
-    urls: list[str] = []
-    for match in URL_REGEX.finditer(html.unescape(text)):
-        url = match.group(0).rstrip(URL_TRAILING_PUNCTUATION)
-        if url and url not in urls:
-            urls.append(url)
-    return urls
+    result: list[str] = []
+    for url in URL_REGEX.findall(html.unescape(text)):
+        url = url.rstrip(URL_TRAILING_PUNCTUATION)
+        if url not in result:
+            result.append(url)
+    return result
 
 
-def find_ad_links(text: str, ad_url_regex: str | re.Pattern[str]) -> list[tuple[str, str]]:
-    pattern = re.compile(ad_url_regex) if isinstance(ad_url_regex, str) else ad_url_regex
-    ads: list[tuple[str, str]] = []
-    seen_ids: set[str] = set()
-    for url in extract_urls(text):
-        match = pattern.search(url)
-        if not match:
-            continue
-        ad_id = match.group(1) if match.lastindex else match.group(0)
-        if ad_id not in seen_ids:
-            ads.append((ad_id, url))
-            seen_ids.add(ad_id)
-    return ads
+def extract_saved_search_ads(text: str) -> list[tuple[str, str]]:
+    from classifier import extract_ad_urls
+
+    return [
+        (url.rsplit("/", 1)[-1].removesuffix(".htm"), url)
+        for url in extract_ad_urls(text)
+    ]
 
 
 def extract_link_domains(text: str) -> list[str]:
@@ -112,79 +85,75 @@ def extract_link_domains(text: str) -> list[str]:
     return domains
 
 
+def classify_saved_search_email(message, config: dict[str, object]):
+    classification = classify_email(
+        message, str(config.get("saved_search_filter", ""))
+    )
+    if classification.category != "saved_search_alert":
+        sender = email.utils.parseaddr(
+            decode_mime_header(str(message.get("From", "")))
+        )[1].strip().casefold()
+        reason = classification.reason
+        if sender != "no.reply@leboncoin.fr":
+            reason = "ignored_sender"
+        elif reason not in {"ignored_body", "no_listing_url", "filtered_search_name"}:
+            reason = "ignored_subject"
+        return [], reason
+    return [
+        (url.rsplit("/", 1)[-1].removesuffix(".htm"), url)
+        for url in classification.ad_urls
+    ], None
+
+
+def imap_internal_date(metadata: bytes):
+    from common import parse_internal_date
+
+    return parse_internal_date(metadata)
+
+
+def is_recent_email(received_at, started_at: datetime) -> bool:
+    if received_at is None:
+        return False
+    if received_at.tzinfo is None:
+        received_at = received_at.replace(tzinfo=timezone.utc)
+    if started_at.tzinfo is None:
+        started_at = started_at.replace(tzinfo=timezone.utc)
+    return received_at.astimezone(timezone.utc) >= started_at.astimezone(timezone.utc)
+
+
 def load_state(state_path: str | Path) -> list[str]:
-    path = Path(state_path)
-    if not path.exists():
-        return []
-    with path.open("r", encoding="utf-8") as file:
-        data = json.load(file)
-    ids = data.get("seen_ids") if isinstance(data, dict) else None
-    if not isinstance(ids, list) or not all(isinstance(item, str) for item in ids):
-        raise ValueError(f"Format d'état invalide dans {path}")
-    return ids[-MAX_STATE_IDS:]
+    from common import load_state as _load_state
+
+    return _load_state(state_path)
 
 
 def save_state(state_path: str | Path, seen_ids: list[str]) -> None:
-    path = Path(state_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    unique_ids = list(dict.fromkeys(seen_ids))[-MAX_STATE_IDS:]
-    temporary_path: str | None = None
+    from common import save_state as _save_state
+
+    _save_state(state_path, seen_ids)
+
+
+def decode_mime_header_compat(value: str | None) -> str:
+    return decode_mime_header(value)
+
+
+def _decode_part(part) -> str:
+    payload = part.get_payload(decode=True)
+    if payload is None:
+        raw = part.get_payload()
+        return raw if isinstance(raw, str) else ""
+    charset = part.get_content_charset() or "utf-8"
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.",
-            suffix=".tmp", delete=False,
-        ) as temporary:
-            temporary_path = temporary.name
-            os.chmod(temporary_path, 0o600)
-            json.dump({"seen_ids": unique_ids}, temporary, ensure_ascii=False)
-            temporary.write("\n")
-            temporary.flush()
-            os.fsync(temporary.fileno())
-        os.replace(temporary_path, path)
-    finally:
-        if temporary_path and os.path.exists(temporary_path):
-            os.unlink(temporary_path)
+        return payload.decode(charset, errors="replace")
+    except LookupError:
+        return payload.decode("utf-8", errors="replace")
 
 
-class SeenState:
-    def __init__(self, path: str | Path):
-        self.path = Path(path)
-        self.ids = load_state(self.path)
-        self._set = set(self.ids)
+def _parse_message(raw_message: bytes):
+    import email
+    import email.policy
 
-    def contains(self, kind: str, value: str) -> bool:
-        return f"{kind}:{value}" in self._set
-
-    def add(self, kind: str, value: str) -> None:
-        item = f"{kind}:{value}"
-        if item in self._set:
-            return
-        self.ids.append(item)
-        self.ids = self.ids[-MAX_STATE_IDS:]
-        self._set = set(self.ids)
-        save_state(self.path, self.ids)
-
-
-def post_discord(webhook: str, title: str, fields: list[tuple[str, str]]) -> None:
-    embed_fields = [
-        {"name": name[:256], "value": value[:1024] or "\u200b", "inline": False}
-        for name, value in fields
-    ]
-    payload = {
-        "embeds": [{"title": title[:256], "fields": embed_fields}],
-        "allowed_mentions": {"parse": []},
-    }
-    request = urllib.request.Request(
-        webhook,
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={"Content-Type": "application/json", "User-Agent": "lbc-mail-alert/1.0"},
-        method="POST",
-    )
-    with urllib.request.urlopen(request, timeout=10) as response:
-        if response.status < 200 or response.status >= 300:
-            raise urllib.error.HTTPError(
-                webhook, response.status, "Réponse Discord inattendue", response.headers, None
-            )
+    return email.message_from_bytes(raw_message, policy=email.policy.default)
 
 
 def start_health_server(port: str | int | None) -> None:
@@ -193,9 +162,9 @@ def start_health_server(port: str | int | None) -> None:
     try:
         port_number = int(port)
     except ValueError as exc:
-        raise ValueError("PORT doit être un nombre entier") from exc
+        raise ValueError("PORT doit être un entier") from exc
     if not 0 < port_number < 65536:
-        raise ValueError("PORT doit être compris entre 1 et 65535")
+        raise ValueError("PORT doit être entre 1 et 65535")
 
     class HealthHandler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
@@ -213,168 +182,159 @@ def start_health_server(port: str | int | None) -> None:
             return
 
     server = HTTPServer(("0.0.0.0", port_number), HealthHandler)
-    thread = threading.Thread(target=server.serve_forever, name="health-server", daemon=True)
-    thread.start()
-    log("INFO", f"Serveur de santé HTTP actif sur 0.0.0.0:{port_number}")
+    threading.Thread(target=server.serve_forever, daemon=True).start()
 
 
-def _parse_message(raw_message: bytes) -> email.message.Message:
-    return email.message_from_bytes(raw_message, policy=email.policy.default)
+def _email_key(message, raw: bytes) -> str:
+    message_id = decode_mime_header(str(message.get("Message-ID", ""))).strip()
+    return message_id or hashlib.sha256(raw).hexdigest()
 
 
-def process_imap_cycle(
-    config: dict[str, object],
-    handle_ad: Callable[[str, str, str], None],
-) -> int:
-    """Traite un lot d'e-mails; handle_ad reçoit (URL, ID annonce, sujet)."""
-    state = SeenState(config["state_path"])  # type: ignore[arg-type]
-    since = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%d-%b-%Y")
-    connection = imaplib.IMAP4_SSL(
-        str(config["imap_server"]), int(config["imap_port"]), timeout=30
+def _draft(
+    classification,
+    url: str,
+    pricing: dict[str, object] | None,
+    text: str,
+) -> Decision:
+    if classification.category == "saved_search_alert":
+        decision = negotiate(
+            "buy",
+            pricing=pricing,
+            search_name=classification.search_name or "",
+            listing_title=classification.search_name or "",
+            listing_description=text[:4000],
+            listing_url=url,
+        )
+        if decision.reason != "gemini_api_key_missing":
+            return decision
+        return Decision(
+            "escalate_human",
+            (
+                f"Bonjour, je vous contacte au sujet de « {classification.search_name} ». "
+                f"Est-elle toujours disponible ? "
+                f"Pouvez-vous me confirmer son état et les modalités d'envoi ou de remise en main propre ?"
+            ),
+            None,
+            "gemini_api_key_missing_template",
+            "buy",
+        )
+    decision = negotiate(
+        "sell",
+        pricing=pricing,
+        listing_title=classification.listing_title or "",
+        buyer_message=text[:3000],
     )
-    processed_ads = 0
-    try:
-        connection.login(str(config["email_user"]), str(config["email_pass"]))
-        status, _ = connection.select("INBOX")
-        if status != "OK":
-            raise imaplib.IMAP4.error("Impossible de sélectionner INBOX")
-        status, search_data = connection.uid("SEARCH", None, "UNSEEN", "SINCE", since)
-        if status != "OK":
-            raise imaplib.IMAP4.error("Échec de la recherche UID UNSEEN")
-        uids = (search_data[0] or b"").split()
+    if decision.reason != "gemini_api_key_missing":
+        return decision
+    title = classification.listing_title or "votre annonce"
+    return Decision(
+        "escalate_human",
+        f"Bonjour, merci pour votre message au sujet de « {title[:100]} ». "
+        "Je vérifie les informations et vous réponds ici.",
+        None,
+        "gemini_api_key_missing_template",
+        "sell",
+    )
 
-        for uid_bytes in uids:
-            status, fetch_data = connection.uid("FETCH", uid_bytes, "(BODY.PEEK[])")
-            if status != "OK":
-                raise imaplib.IMAP4.error(f"Échec de lecture du message UID {uid_bytes!r}")
-            raw_message = next(
-                (item[1] for item in fetch_data if isinstance(item, tuple) and len(item) > 1),
-                None,
-            )
-            if not isinstance(raw_message, bytes):
-                log("ERROR", f"Réponse IMAP vide pour UID {uid_bytes.decode(errors='replace')}")
-                continue
 
-            message = _parse_message(raw_message)
-            sender = decode_mime_header(str(message.get("From", "")))
+def process_cycle(config: dict[str, object], state: StateStore) -> int:
+    max_age = float(os.getenv("MAX_EMAIL_AGE_HOURS", "6"))
+    if not math.isfinite(max_age) or max_age <= 0:
+        raise ValueError("MAX_EMAIL_AGE_HOURS doit être supérieur à zéro")
+    pricing = load_pricing_config()
+    processed = 0
+    with imap_batch(config, max_age) as (emails, mark_seen):
+        for item in emails:
+            message = item.message
+            mail_key = _email_key(message, item.raw)
             subject = decode_mime_header(str(message.get("Subject", "")))
-            if str(config["sender_filter"]).casefold() not in sender.casefold():
+            if state.contains("seen_mail_ids", mail_key):
+                if bool(config.get("mark_as_seen", True)):
+                    mark_seen(item.uid)
                 continue
-            subject_filter = str(config["subject_filter"])
-            if subject_filter and subject_filter.casefold() not in subject.casefold():
+            classification = classify_email(
+                message, os.getenv("SAVED_SEARCH_FILTER", "")
+            )
+            category = classification.category
+            if category == "ignored":
+                log("INFO", f"{classification.reason}: sujet={subject[:120]!r}")
+                state.add("seen_mail_ids", mail_key)
+                if bool(config.get("mark_as_seen", True)):
+                    mark_seen(item.uid)
+                processed += 1
                 continue
-
-            message_id = decode_mime_header(str(message.get("Message-ID", ""))).strip()
-            if not message_id:
-                message_id = f"uid-{uid_bytes.decode(errors='replace')}"
-            if state.contains("message", message_id):
-                if bool(config["mark_as_seen"]):
-                    connection.uid("STORE", uid_bytes, "+FLAGS", "(\\Seen)")
-                continue
-
             body = extract_message_text(message)
-            ads = find_ad_links(body, config["ad_url_regex"])  # type: ignore[arg-type]
-            if not ads:
-                domains = ", ".join(extract_link_domains(body)) or "aucun"
-                log(
-                    "INFO",
-                    f"Aucune URL Leboncoin reconnue; sujet={subject[:160]!r}; "
-                    f"domaines={domains[:200]}",
+            if category in {"order_or_sale", "listing_status"}:
+                notify_event(
+                    category,
+                    category,
+                    subject,
+                    message=body[:1500],
+                    status="informative",
+                    reason=classification.reason,
                 )
-                state.add("message", message_id)
-                if bool(config["mark_as_seen"]):
-                    connection.uid("STORE", uid_bytes, "+FLAGS", "(\\Seen)")
+                state.add("seen_mail_ids", mail_key)
+                if bool(config.get("mark_as_seen", True)):
+                    mark_seen(item.uid)
+                processed += 1
                 continue
 
-            unfinished = False
-            for ad_id, url in ads:
-                if state.contains("ad", ad_id):
+            urls = classification.ad_urls or [""]
+            for url in urls:
+                listing_id = url.rsplit("/", 1)[-1].removesuffix(".htm") if url else ""
+                if listing_id and state.contains("seen_ad_ids", listing_id):
+                    log("INFO", f"duplicate_listing: id={listing_id}")
                     continue
-                if processed_ads >= int(config["max_ads_per_cycle"]):
-                    unfinished = True
-                    break
-                handle_ad(url, ad_id, subject)
-                state.add("ad", ad_id)
-                processed_ads += 1
+                decision = _draft(classification, url, pricing, body)
+                if decision.action == "send":
+                    decision = Decision(
+                        "escalate_human",
+                        decision.message,
+                        decision.proposed_price,
+                        "manual_mode_only",
+                        decision.mode,
+                    )
+                notify_event(
+                    category,
+                    "buy_alert" if category == "saved_search_alert" else "escalated",
+                    classification.listing_title or classification.search_name or subject,
+                    url=url,
+                    price=decision.proposed_price,
+                    message=decision.message,
+                    status=decision.action,
+                    reason=decision.reason,
+                    details={"decision": decision.as_dict()},
+                )
+                if listing_id:
+                    state.add("seen_ad_ids", listing_id)
+                if category == "buyer_message":
+                    state.add("replied_message_keys", mail_key)
+            state.add("seen_mail_ids", mail_key)
+            if bool(config.get("mark_as_seen", True)):
+                mark_seen(item.uid)
+            processed += 1
+    return processed
 
-            if unfinished:
-                break
-            state.add("message", message_id)
-            if bool(config["mark_as_seen"]):
-                status, _ = connection.uid("STORE", uid_bytes, "+FLAGS", "(\\Seen)")
-                if status != "OK":
-                    raise imaplib.IMAP4.error(f"Impossible de marquer UID {uid_bytes!r} comme lu")
-    finally:
-        try:
-            connection.logout()
-        except (imaplib.IMAP4.error, OSError):
-            pass
-    return processed_ads
 
-
-def load_config(require_webhook: bool = True) -> dict[str, object]:
-    required = ["EMAIL_USER", "EMAIL_PASS"]
-    if require_webhook:
-        required.append("DISCORD_WEBHOOK")
-    missing = [name for name in required if not os.environ.get(name, "").strip()]
+def load_config(require_webhook: bool = False) -> dict[str, object]:
+    required = ("EMAIL_USER", "EMAIL_PASS")
+    missing = [key for key in required if not os.getenv(key, "").strip()]
     if missing:
         raise ValueError("Variables obligatoires absentes : " + ", ".join(missing))
-
-    try:
-        imap_port = int(os.getenv("IMAP_PORT", "993"))
-        poll_seconds = int(os.getenv("POLL_SECONDS", "20"))
-        max_ads = int(os.getenv("MAX_ADS_PER_CYCLE", "5"))
-    except ValueError as exc:
-        raise ValueError("IMAP_PORT, POLL_SECONDS et MAX_ADS_PER_CYCLE doivent être des entiers") from exc
-    if imap_port < 1 or imap_port > 65535 or poll_seconds < 1 or max_ads < 1:
-        raise ValueError("IMAP_PORT, POLL_SECONDS et MAX_ADS_PER_CYCLE doivent être positifs et valides")
+    state_dir = Path(os.getenv("STATE_DIR", "/tmp/lbc"))
+    state_dir.mkdir(parents=True, exist_ok=True)
     mark_as_seen = os.getenv("MARK_AS_SEEN", "true").strip().casefold()
     if mark_as_seen not in {"true", "false"}:
         raise ValueError("MARK_AS_SEEN doit valoir true ou false")
-
-    state_dir = Path(os.getenv("STATE_DIR", "/tmp/lbc"))
-    state_dir.mkdir(parents=True, exist_ok=True)
-    regex = os.getenv("AD_URL_REGEX", DEFAULT_AD_URL_REGEX)
-    try:
-        re.compile(regex)
-    except re.error as exc:
-        raise ValueError(f"AD_URL_REGEX invalide : {exc}") from exc
-
     return {
         "imap_server": os.getenv("IMAP_SERVER", "imap.gmail.com"),
-        "imap_port": imap_port,
-        "email_user": os.environ["EMAIL_USER"],
+        "imap_port": env_int("IMAP_PORT", 993, 1),
+        "email_user": os.environ["EMAIL_USER"].strip(),
         "email_pass": os.environ["EMAIL_PASS"],
-        "discord_webhook": os.environ.get("DISCORD_WEBHOOK", ""),
-        "sender_filter": os.getenv("SENDER_FILTER", "leboncoin"),
-        "subject_filter": os.getenv("SUBJECT_FILTER", ""),
-        "poll_seconds": poll_seconds,
-        "max_ads_per_cycle": max_ads,
-        "message_text": os.getenv("MESSAGE_TEXT", "Bonjour, toujours dispo ?"),
-        "ad_url_regex": regex,
+        "poll_seconds": env_int("POLL_SECONDS", 30, 1),
         "mark_as_seen": mark_as_seen == "true",
         "state_path": state_dir / "lbc_seen.json",
     }
-
-
-def alert_handler(config: dict[str, object]) -> Callable[[str, str, str], None]:
-    webhook = str(config["discord_webhook"])
-    message_text = str(config["message_text"])
-
-    def handle(url: str, ad_id: str, subject: str) -> None:
-        post_discord(
-            webhook,
-            "Nouvelle alerte Leboncoin",
-            [
-                ("Sujet", subject or "(sans sujet)"),
-                ("ID annonce", ad_id),
-                ("URL", url),
-                ("Message prêt à copier", message_text),
-            ],
-        )
-        log("INFO", f"Alerte Discord envoyée pour l'annonce {ad_id}")
-
-    return handle
 
 
 def run() -> int:
@@ -384,16 +344,15 @@ def run() -> int:
     except (OSError, ValueError) as exc:
         log("ERROR", str(exc))
         return 2
-
-    log("INFO", "Veille IMAP démarrée (mode alerte Discord uniquement)")
-    handler = alert_handler(config)
+    state = StateStore(config["state_path"])  # type: ignore[arg-type]
+    log("INFO", "Veille IMAP légère démarrée.")
     while True:
         try:
-            count = process_imap_cycle(config, handler)
+            count = process_cycle(config, state)
             if count:
-                log("INFO", f"{count} annonce(s) traitée(s) pendant ce cycle")
+                log("INFO", f"{count} courriel(s) traité(s)")
         except Exception as exc:
-            log("ERROR", f"Erreur pendant le cycle IMAP/Discord : {type(exc).__name__}: {exc}")
+            log("ERROR", f"Erreur de cycle IMAP : {type(exc).__name__}: {exc}")
         time.sleep(int(config["poll_seconds"]))
 
 
