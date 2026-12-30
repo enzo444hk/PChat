@@ -1,0 +1,25 @@
+{
+  "sell_inventory": [
+    {
+      "match_keywords": ["rtx 3060 ti", "3060ti"],
+      "title": "RTX 3060 Ti",
+      "cost_price": 180,
+      "listed_price": 250,
+      "min_sell_price": 220,
+      "shipping_allowed": true,
+      "location": "Lamballe",
+      "specs_summary": "Carte graphique testée",
+      "condition": "Bon état"
+    }
+  ],
+  "buy_targets": [
+    {
+      "search_name": "RTX 3060 Ti / 3070",
+      "keywords": ["rtx", "3060", "3070"],
+      "target_buy_price": 180,
+      "max_buy_price": 220,
+      "opening_style": "courtois",
+      "required_checks": ["facture", "test OCCT / benchmark"]
+    }
+  ]
+}
